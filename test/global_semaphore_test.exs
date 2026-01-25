@@ -23,6 +23,40 @@ defmodule GlobalSemaphoreTest do
     assert result == :done
   end
 
+  test "acquire/release works correctly" do
+    assert :ok = GlobalSemaphore.acquire(@semaphore_name)
+    assert :ok = GlobalSemaphore.release(@semaphore_name)
+  end
+
+  test "acquire blocks when no permits available" do
+    test_pid = self()
+
+    # Acquire all permits (limit is 2)
+    :ok = GlobalSemaphore.acquire(@semaphore_name)
+    :ok = GlobalSemaphore.acquire(@semaphore_name)
+
+    # Third acquire should block
+    task =
+      Task.async(fn ->
+        send(test_pid, :waiting)
+        GlobalSemaphore.acquire(@semaphore_name)
+        send(test_pid, :acquired)
+      end)
+
+    assert_receive :waiting, 100
+    refute_receive :acquired, 100
+
+    # Release one permit
+    :ok = GlobalSemaphore.release(@semaphore_name)
+
+    assert_receive :acquired, 100
+    Task.await(task)
+
+    # Cleanup
+    :ok = GlobalSemaphore.release(@semaphore_name)
+    :ok = GlobalSemaphore.release(@semaphore_name)
+  end
+
   test "limits concurrency to max value" do
     test_pid = self()
 
