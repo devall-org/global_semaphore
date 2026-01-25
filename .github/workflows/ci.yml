@@ -45,5 +45,8 @@ jobs:
       - name: Compile
         run: mix compile --warnings-as-errors
 
+      - name: Start EPMD
+        run: epmd -daemon
+
       - name: Run tests
-        run: elixir --sname test -S mix test
+        run: mix test
