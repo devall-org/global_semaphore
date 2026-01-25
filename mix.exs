@@ -2,7 +2,7 @@ defmodule GlobalSemaphore.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/jechol/global_semaphore"
+  @source_url "https://github.com/devall-org/global_semaphore"
 
   def project do
     [
