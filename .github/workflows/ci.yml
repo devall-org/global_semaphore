@@ -11,6 +11,7 @@ jobs:
     runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix:
         elixir: ['1.18', '1.19']
         otp: ['27', '28']
@@ -45,4 +46,4 @@ jobs:
         run: mix compile --warnings-as-errors
 
       - name: Run tests
-        run: mix test
+        run: elixir --sname test -S mix test
