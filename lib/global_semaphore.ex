@@ -36,18 +36,34 @@ defmodule GlobalSemaphore do
   end
 
   @doc """
-  Executes the given function with concurrency limit.
+  Acquires a permit, blocking until one is available.
 
-  Waits until a slot is available, executes the function, then releases the slot.
+  Must be paired with `release/1`. Prefer `with_permit/2` for automatic release.
   """
-  def with_permit(name, fun) do
+  def acquire(name) do
     ensure_started(name)
     :ok = GenServer.call(global_name(name), :acquire, :infinity)
+  end
+
+  @doc """
+  Releases a permit previously acquired with `acquire/1`.
+  """
+  def release(name) do
+    GenServer.cast(global_name(name), :release)
+  end
+
+  @doc """
+  Executes the given function with concurrency limit.
+
+  Acquires a permit, executes the function, then releases. Handles exceptions safely.
+  """
+  def with_permit(name, fun) do
+    acquire(name)
 
     try do
       fun.()
     after
-      GenServer.cast(global_name(name), :release)
+      release(name)
     end
   end
 
