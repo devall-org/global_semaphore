@@ -33,14 +33,22 @@ end
 config :global_semaphore, :limits,
   pdf_api: 3,
   email_api: 5
+```
 
-# anywhere in your code
+```elixir
+# Recommended: automatic acquire/release
 GlobalSemaphore.with_permit(:pdf_api, fn ->
   call_pdf_api()
 end)
-```
 
-That's it.
+# Manual control when needed
+GlobalSemaphore.acquire(:pdf_api)
+try do
+  call_pdf_api()
+after
+  GlobalSemaphore.release(:pdf_api)
+end
+```
 
 ## Limitations
 
