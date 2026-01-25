@@ -1,0 +1,108 @@
+defmodule GlobalSemaphoreTest do
+  use ExUnit.Case
+
+  @semaphore_name :test_semaphore
+
+  setup do
+    Application.put_env(:global_semaphore, :limits, [{@semaphore_name, 2}])
+
+    case :global.whereis_name({GlobalSemaphore, @semaphore_name}) do
+      :undefined -> :ok
+      pid -> GenServer.stop(pid)
+    end
+
+    :ok
+  end
+
+  test "executes immediately within concurrency limit" do
+    result =
+      GlobalSemaphore.with_permit(@semaphore_name, fn ->
+        :done
+      end)
+
+    assert result == :done
+  end
+
+  test "limits concurrency to max value" do
+    test_pid = self()
+
+    task1 =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, {:started, 1})
+          receive(do: (:release -> :done))
+        end)
+      end)
+
+    task2 =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, {:started, 2})
+          receive(do: (:release -> :done))
+        end)
+      end)
+
+    assert_receive {:started, _}, 1000
+    assert_receive {:started, _}, 1000
+
+    task3 =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, {:started, 3})
+          :done
+        end)
+      end)
+
+    refute_receive {:started, 3}, 100
+
+    send(task1.pid, :release)
+    Task.await(task1)
+
+    assert_receive {:started, 3}, 1000
+
+    send(task2.pid, :release)
+    Task.await(task2)
+    Task.await(task3)
+  end
+
+  test "queued requests are processed in order" do
+    test_pid = self()
+    execution_order = :ets.new(:execution_order, [:ordered_set, :public])
+
+    Application.put_env(:global_semaphore, :limits, [{@semaphore_name, 1}])
+
+    case :global.whereis_name({GlobalSemaphore, @semaphore_name}) do
+      :undefined -> :ok
+      pid -> GenServer.stop(pid)
+    end
+
+    blocker =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, :blocker_started)
+          receive(do: (:release -> :ok))
+        end)
+      end)
+
+    assert_receive :blocker_started, 1000
+
+    tasks =
+      for i <- 1..3 do
+        Task.async(fn ->
+          GlobalSemaphore.with_permit(@semaphore_name, fn ->
+            :ets.insert(execution_order, {System.monotonic_time(), i})
+            Process.sleep(10)
+          end)
+        end)
+      end
+
+    Process.sleep(50)
+    send(blocker.pid, :release)
+    Task.await(blocker)
+
+    Enum.each(tasks, &Task.await/1)
+
+    order = :ets.tab2list(execution_order) |> Enum.map(&elem(&1, 1))
+    assert order == [1, 2, 3]
+  end
+end
