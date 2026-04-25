@@ -10,6 +10,11 @@ Cluster-wide semaphore with a dead-simple API.
 GlobalSemaphore.with_permit(:pdf_api, fn ->
   generate_pdf()  # max 3 concurrent calls across the entire cluster
 end)
+
+# With priority (lower number = higher priority, default 5)
+GlobalSemaphore.with_permit({:pdf_api, 1}, fn ->
+  generate_pdf()  # high priority, preempts normal/low requests in the queue
+end)
 ```
 
 ## Why?
@@ -22,7 +27,7 @@ end)
 
 ```elixir
 def deps do
-  [{:global_semaphore, "~> 0.1.0"}]
+  [{:global_semaphore, "~> 0.2.0"}]
 end
 ```
 
@@ -41,8 +46,14 @@ GlobalSemaphore.with_permit(:pdf_api, fn ->
   call_pdf_api()
 end)
 
+# With priority (lower number = higher priority, default 5)
+GlobalSemaphore.with_permit({:pdf_api, 1}, fn -> call_pdf_api() end)   # high
+GlobalSemaphore.with_permit({:pdf_api, 5}, fn -> call_pdf_api() end)   # normal (default)
+GlobalSemaphore.with_permit({:pdf_api, 10}, fn -> call_pdf_api() end)  # low
+
 # Manual control when needed
 GlobalSemaphore.acquire(:pdf_api)
+GlobalSemaphore.acquire({:pdf_api, 1})
 try do
   call_pdf_api()
 after
