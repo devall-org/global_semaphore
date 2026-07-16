@@ -20,6 +20,7 @@ end)
 ## Why?
 
 - **Cluster-wide**: Works across all nodes, not just one
+- **Crash-safe**: Automatically reclaims permits and removes queued calls when their processes exit
 - **Simple**: One config line, one function call. No complex concepts.
 - **No dependencies**: Uses Erlang's built-in `:global` module
 
@@ -27,7 +28,7 @@ end)
 
 ```elixir
 def deps do
-  [{:global_semaphore, "~> 0.2.0"}]
+  [{:global_semaphore, "~> 0.3.0"}]
 end
 ```
 
@@ -50,15 +51,6 @@ end)
 GlobalSemaphore.with_permit({:pdf_api, 1}, fn -> call_pdf_api() end)   # high
 GlobalSemaphore.with_permit({:pdf_api, 5}, fn -> call_pdf_api() end)   # normal (default)
 GlobalSemaphore.with_permit({:pdf_api, 10}, fn -> call_pdf_api() end)  # low
-
-# Manual control when needed
-GlobalSemaphore.acquire(:pdf_api)
-GlobalSemaphore.acquire({:pdf_api, 1})
-try do
-  call_pdf_api()
-after
-  GlobalSemaphore.release(:pdf_api)
-end
 ```
 
 ## Limitations
