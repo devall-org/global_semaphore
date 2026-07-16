@@ -23,38 +23,49 @@ defmodule GlobalSemaphoreTest do
     assert result == :done
   end
 
-  test "acquire/release works correctly" do
-    assert :ok = GlobalSemaphore.acquire(@semaphore_name)
-    assert :ok = GlobalSemaphore.release(@semaphore_name)
+  test "releases the permit after the function returns" do
+    GlobalSemaphore.with_permit(@semaphore_name, fn -> :done end)
+
+    semaphore_pid = :global.whereis_name({GlobalSemaphore, @semaphore_name})
+    state = :sys.get_state(semaphore_pid)
+
+    assert map_size(state.holders) == 0
   end
 
-  test "acquire blocks when no permits available" do
+  test "waits when no permits are available" do
     test_pid = self()
 
-    # Acquire all permits (limit is 2)
-    :ok = GlobalSemaphore.acquire(@semaphore_name)
-    :ok = GlobalSemaphore.acquire(@semaphore_name)
+    holders =
+      for holder_num <- 1..2 do
+        Task.async(fn ->
+          GlobalSemaphore.with_permit(@semaphore_name, fn ->
+            send(test_pid, {:holder_started, holder_num})
+            receive(do: (:release -> :ok))
+          end)
+        end)
+      end
 
-    # Third acquire should block
-    task =
+    assert_receive {:holder_started, _holder_num}, 1000
+    assert_receive {:holder_started, _holder_num}, 1000
+
+    waiter =
       Task.async(fn ->
         send(test_pid, :waiting)
-        GlobalSemaphore.acquire(@semaphore_name)
-        send(test_pid, :acquired)
+        GlobalSemaphore.with_permit(@semaphore_name, fn -> send(test_pid, :acquired) end)
       end)
 
     assert_receive :waiting, 100
     refute_receive :acquired, 100
 
-    # Release one permit
-    :ok = GlobalSemaphore.release(@semaphore_name)
+    [first_holder, second_holder] = holders
+    send(first_holder.pid, :release)
+    Task.await(first_holder)
 
-    assert_receive :acquired, 100
-    Task.await(task)
+    assert_receive :acquired, 1000
+    Task.await(waiter)
 
-    # Cleanup
-    :ok = GlobalSemaphore.release(@semaphore_name)
-    :ok = GlobalSemaphore.release(@semaphore_name)
+    send(second_holder.pid, :release)
+    Task.await(second_holder)
   end
 
   test "limits concurrency to max value" do
@@ -119,13 +130,13 @@ defmodule GlobalSemaphoreTest do
 
     assert_receive :blocker_started, 1000
 
-    # 낮은 priority(=낮은 우선순위)를 먼저 enqueue
+    # Enqueue the lower-priority request first
     low =
       Task.async(fn ->
         GlobalSemaphore.with_permit({@semaphore_name, 2}, fn -> :low end)
       end)
 
-    # 잠시 후 높은 priority(=높은 우선순위)를 enqueue
+    # Enqueue the higher-priority request afterward
     Process.sleep(20)
 
     high =
@@ -137,7 +148,7 @@ defmodule GlobalSemaphoreTest do
     send(blocker.pid, :release)
     Task.await(blocker)
 
-    # priority 1이 먼저 실행되어야 함
+    # Priority 1 should execute first
     assert Task.await(high) == :high
     assert Task.await(low) == :low
   end
@@ -291,7 +302,7 @@ defmodule GlobalSemaphoreTest do
   defp wait_until_queued(expected_count, attempts) when attempts > 0 do
     semaphore_pid = :global.whereis_name({GlobalSemaphore, @semaphore_name})
     state = :sys.get_state(semaphore_pid)
-    queued_count = state.queues |> Map.values() |> Enum.map(&:queue.len/1) |> Enum.sum()
+    queued_count = map_size(state.waiters)
 
     if queued_count == expected_count do
       :ok
@@ -302,6 +313,6 @@ defmodule GlobalSemaphoreTest do
   end
 
   defp wait_until_queued(expected_count, 0) do
-    flunk("queue 크기가 #{expected_count}이 되지 않았습니다")
+    flunk("queue size did not reach #{expected_count}")
   end
 end

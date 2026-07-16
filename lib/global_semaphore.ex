@@ -41,39 +41,29 @@ defmodule GlobalSemaphore do
   end
 
   @doc """
-  Acquires a permit, blocking until one is available.
-
-  Must be paired with `release/1`. Prefer `with_permit/2` for automatic release.
-  """
-  def acquire(name_or_tuple) do
-    {name, priority} = parse(name_or_tuple)
-    ensure_started(name)
-    :ok = GenServer.call(global_name(name), {:acquire, priority}, :infinity)
-  end
-
-  @doc """
-  Releases a permit previously acquired with `acquire/1`.
-
-  Must be called from the process that acquired the permit.
-  """
-  def release(name_or_tuple) do
-    {name, _priority} = parse(name_or_tuple)
-    GenServer.cast(global_name(name), {:release, self()})
-  end
-
-  @doc """
   Executes the given function with concurrency limit.
 
   Acquires a permit, executes the function, then releases. Handles exceptions safely.
   """
+  @spec with_permit(term() | {term(), integer()}, (-> result)) :: result when result: term()
   def with_permit(name_or_tuple, fun) do
-    acquire(name_or_tuple)
+    {name, priority} = parse(name_or_tuple)
+    monitor_ref = acquire(name, priority)
 
     try do
       fun.()
     after
-      release(name_or_tuple)
+      release(name, monitor_ref)
     end
+  end
+
+  defp acquire(name, priority) do
+    ensure_started(name)
+    GenServer.call(global_name(name), {:acquire, priority}, :infinity)
+  end
+
+  defp release(name, monitor_ref) do
+    GenServer.cast(global_name(name), {:release, monitor_ref})
   end
 
   defp parse({name, priority}), do: {name, priority}
@@ -104,34 +94,45 @@ defmodule GlobalSemaphore do
   @impl true
   def init(name) do
     max = max_concurrency(name)
-    {:ok, %{name: name, max: max, current: 0, holders: %{}, queues: %{}}}
+
+    {:ok,
+     %{
+       max: max,
+       holders: %{},
+       waiters: %{},
+       waiter_order: :gb_sets.empty(),
+       next_seq: 0
+     }}
   end
 
   @impl true
-  def handle_call({:acquire, _priority}, from, %{max: max, current: current} = state)
-      when current < max do
+  def handle_call({:acquire, _priority}, from, %{max: max, holders: holders} = state)
+      when map_size(holders) < max do
     monitor_ref = monitor_caller(from)
-    holders = Map.put(state.holders, monitor_ref, caller_pid(from))
+    holders = Map.put(holders, monitor_ref, caller_pid(from))
 
-    {:reply, :ok, %{state | current: current + 1, holders: holders}}
+    {:reply, monitor_ref, %{state | holders: holders}}
   end
 
-  def handle_call({:acquire, priority}, from, %{queues: queues} = state) do
-    queue = Map.get(queues, priority, :queue.new())
-    waiter = %{from: from, monitor_ref: monitor_caller(from)}
-    new_queues = Map.put(queues, priority, :queue.in(waiter, queue))
-    {:noreply, %{state | queues: new_queues}}
+  def handle_call({:acquire, priority}, from, state) do
+    monitor_ref = monitor_caller(from)
+    queue_key = {priority, state.next_seq, monitor_ref}
+    waiters = Map.put(state.waiters, monitor_ref, %{from: from, queue_key: queue_key})
+    waiter_order = :gb_sets.add(queue_key, state.waiter_order)
+
+    {:noreply,
+     %{state | waiters: waiters, waiter_order: waiter_order, next_seq: state.next_seq + 1}}
   end
 
   @impl true
-  def handle_cast({:release, caller_pid}, state) do
-    case pop_holder(state.holders, caller_pid) do
-      {{monitor_ref, _holder_pid}, holders} ->
-        Process.demonitor(monitor_ref, [:flush])
-        {:noreply, release_permit(%{state | holders: holders})}
-
-      :empty ->
+  def handle_cast({:release, monitor_ref}, state) do
+    case Map.pop(state.holders, monitor_ref) do
+      {nil, _holders} ->
         {:noreply, state}
+
+      {holder_pid, holders} when is_pid(holder_pid) ->
+        Process.demonitor(monitor_ref, [:flush])
+        {:noreply, grant_next_waiter(%{state | holders: holders})}
     end
   end
 
@@ -142,79 +143,45 @@ defmodule GlobalSemaphore do
         {:noreply, remove_waiter(state, monitor_ref)}
 
       {_holder_pid, holders} ->
-        {:noreply, release_permit(%{state | holders: holders})}
+        {:noreply, grant_next_waiter(%{state | holders: holders})}
     end
   end
 
   defp monitor_caller(from), do: from |> caller_pid() |> Process.monitor()
   defp caller_pid({pid, _tag}), do: pid
 
-  defp pop_holder(holders, caller_pid) do
-    case Enum.find(holders, fn {_monitor_ref, holder_pid} -> holder_pid == caller_pid end) do
-      nil ->
-        :empty
+  defp grant_next_waiter(%{waiter_order: waiter_order} = state) do
+    case :gb_sets.is_empty(waiter_order) do
+      false ->
+        {{_priority, _seq, monitor_ref}, waiter_order} =
+          :gb_sets.take_smallest(waiter_order)
 
-      holder ->
-        {holder, Map.delete(holders, elem(holder, 0))}
-    end
-  end
-
-  defp release_permit(%{current: current, holders: holders, queues: queues} = state) do
-    case dequeue(queues) do
-      {waiter, new_queues} ->
-        GenServer.reply(waiter.from, :ok)
+        {waiter, waiters} = Map.pop!(state.waiters, monitor_ref)
+        GenServer.reply(waiter.from, monitor_ref)
 
         %{
           state
-          | holders: Map.put(holders, waiter.monitor_ref, caller_pid(waiter.from)),
-            queues: new_queues
+          | holders: Map.put(state.holders, monitor_ref, caller_pid(waiter.from)),
+            waiters: waiters,
+            waiter_order: waiter_order
         }
 
-      :empty ->
-        %{state | current: current - 1}
+      true ->
+        state
     end
   end
 
-  defp remove_waiter(%{queues: queues} = state, monitor_ref) do
-    new_queues =
-      queues
-      |> Enum.reduce(%{}, fn {priority, queue}, acc ->
-        new_queue =
-          queue
-          |> :queue.to_list()
-          |> Enum.reject(&(&1.monitor_ref == monitor_ref))
-          |> :queue.from_list()
+  defp remove_waiter(state, monitor_ref) do
+    case Map.pop(state.waiters, monitor_ref) do
+      {nil, _waiters} ->
+        state
 
-        if :queue.is_empty(new_queue) do
-          acc
-        else
-          Map.put(acc, priority, new_queue)
-        end
-      end)
-
-    %{state | queues: new_queues}
-  end
-
-  # 낮은 priority 숫자 = 높은 우선순위 (먼저 dequeue)
-  defp dequeue(queues) do
-    queues
-    |> Map.keys()
-    |> Enum.sort()
-    |> Enum.find_value(:empty, fn priority ->
-      case :queue.out(Map.fetch!(queues, priority)) do
-        {{:value, waiter}, new_queue} ->
-          new_queues =
-            if :queue.is_empty(new_queue) do
-              Map.delete(queues, priority)
-            else
-              Map.put(queues, priority, new_queue)
-            end
-
-          {waiter, new_queues}
-
-        {:empty, _} ->
-          nil
-      end
-    end)
+      {%{queue_key: queue_key}, waiters} ->
+        %{
+          state
+          | waiters: waiters,
+            waiter_order: :gb_sets.delete(queue_key, state.waiter_order)
+        }
+    end
   end
 end
