@@ -224,4 +224,84 @@ defmodule GlobalSemaphoreTest do
     order = :ets.tab2list(execution_order) |> Enum.map(&elem(&1, 1))
     assert order == [1, 2, 3]
   end
+
+  test "reclaims a permit when its holder exits" do
+    Application.put_env(:global_semaphore, :limits, [{@semaphore_name, 1}])
+    test_pid = self()
+
+    holder_pid =
+      spawn(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, :holder_started)
+          Process.sleep(:infinity)
+        end)
+      end)
+
+    assert_receive :holder_started, 1000
+
+    waiter =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn -> :acquired end)
+      end)
+
+    wait_until_queued(1)
+    Process.exit(holder_pid, :kill)
+
+    assert Task.await(waiter) == :acquired
+  end
+
+  test "removes an exited waiter from the queue" do
+    Application.put_env(:global_semaphore, :limits, [{@semaphore_name, 1}])
+    test_pid = self()
+
+    holder =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, :holder_started)
+          receive(do: (:release -> :ok))
+        end)
+      end)
+
+    assert_receive :holder_started, 1000
+
+    exited_waiter =
+      spawn(fn ->
+        send(test_pid, :exited_waiter_started)
+        GlobalSemaphore.with_permit(@semaphore_name, fn -> :never_runs end)
+      end)
+
+    assert_receive :exited_waiter_started, 1000
+    wait_until_queued(1)
+    Process.exit(exited_waiter, :kill)
+    wait_until_queued(0)
+
+    live_waiter =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn -> :acquired end)
+      end)
+
+    send(holder.pid, :release)
+    Task.await(holder)
+
+    assert Task.await(live_waiter) == :acquired
+  end
+
+  defp wait_until_queued(expected_count, attempts \\ 100)
+
+  defp wait_until_queued(expected_count, attempts) when attempts > 0 do
+    semaphore_pid = :global.whereis_name({GlobalSemaphore, @semaphore_name})
+    state = :sys.get_state(semaphore_pid)
+    queued_count = state.queues |> Map.values() |> Enum.map(&:queue.len/1) |> Enum.sum()
+
+    if queued_count == expected_count do
+      :ok
+    else
+      Process.sleep(10)
+      wait_until_queued(expected_count, attempts - 1)
+    end
+  end
+
+  defp wait_until_queued(expected_count, 0) do
+    flunk("queue 크기가 #{expected_count}이 되지 않았습니다")
+  end
 end

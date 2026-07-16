@@ -2,6 +2,17 @@ defmodule GlobalSemaphore.DistributedTest do
   use ExUnit.Case
 
   @semaphore_name :distributed_test_semaphore
+  @remote_holder_source """
+  defmodule GlobalSemaphore.DistributedTestHolder do
+    def hold(test_pid, label, semaphore_name) do
+      result = GlobalSemaphore.acquire(semaphore_name)
+      send(test_pid, {:acquired, label, result})
+      receive do
+        :release -> GlobalSemaphore.release(semaphore_name)
+      end
+    end
+  end
+  """
 
   setup do
     # Start current node as distributed if not already
@@ -41,6 +52,7 @@ defmodule GlobalSemaphore.DistributedTest do
     ])
 
     :rpc.call(node, Application, :ensure_all_started, [:global_semaphore])
+    :rpc.call(node, Code, :compile_string, [@remote_holder_source])
 
     # Sync global registry across nodes
     :global.sync()
@@ -52,6 +64,14 @@ defmodule GlobalSemaphore.DistributedTest do
     :peer.stop(pid)
   end
 
+  defp start_remote_holder(node, label) do
+    Node.spawn(node, GlobalSemaphore.DistributedTestHolder, :hold, [
+      self(),
+      label,
+      @semaphore_name
+    ])
+  end
+
   test "semaphore is shared across nodes via :global" do
     {peer_pid, peer_node} = start_peer(:peer1)
 
@@ -61,18 +81,20 @@ defmodule GlobalSemaphore.DistributedTest do
 
       # Verify the semaphore is visible from peer via :global
       semaphore_pid = :global.whereis_name({GlobalSemaphore, @semaphore_name})
-      peer_semaphore_pid = :rpc.call(peer_node, :global, :whereis_name, [{GlobalSemaphore, @semaphore_name}])
+
+      peer_semaphore_pid =
+        :rpc.call(peer_node, :global, :whereis_name, [{GlobalSemaphore, @semaphore_name}])
 
       assert semaphore_pid == peer_semaphore_pid
       assert is_pid(semaphore_pid)
 
       # Acquire from peer - should work (limit is 2)
-      result = :rpc.call(peer_node, GlobalSemaphore, :acquire, [@semaphore_name])
-      assert result == :ok
+      peer_holder = start_remote_holder(peer_node, :peer)
+      assert_receive {:acquired, :peer, :ok}, 1000
 
       # Release both
       GlobalSemaphore.release(@semaphore_name)
-      :rpc.call(peer_node, GlobalSemaphore, :release, [@semaphore_name])
+      send(peer_holder, :release)
     after
       stop_peer(peer_pid)
     end
@@ -86,21 +108,8 @@ defmodule GlobalSemaphore.DistributedTest do
 
     try do
       # Acquire both permits from peer nodes
-      task1 =
-        Task.async(fn ->
-          result = :rpc.call(node1, GlobalSemaphore, :acquire, [@semaphore_name])
-          send(test_pid, {:acquired, :node1, result})
-          receive(do: (:release -> :ok))
-          :rpc.call(node1, GlobalSemaphore, :release, [@semaphore_name])
-        end)
-
-      task2 =
-        Task.async(fn ->
-          result = :rpc.call(node2, GlobalSemaphore, :acquire, [@semaphore_name])
-          send(test_pid, {:acquired, :node2, result})
-          receive(do: (:release -> :ok))
-          :rpc.call(node2, GlobalSemaphore, :release, [@semaphore_name])
-        end)
+      holder1 = start_remote_holder(node1, :node1)
+      holder2 = start_remote_holder(node2, :node2)
 
       # Wait for both to acquire
       assert_receive {:acquired, :node1, :ok}, 1000
@@ -118,16 +127,14 @@ defmodule GlobalSemaphore.DistributedTest do
       refute_receive :primary_acquired, 300
 
       # Release one permit
-      send(task1.pid, :release)
-      Task.await(task1)
+      send(holder1, :release)
 
       # Now primary should acquire
       assert_receive :primary_acquired, 1000
       Task.await(task3)
 
       # Cleanup
-      send(task2.pid, :release)
-      Task.await(task2)
+      send(holder2, :release)
       GlobalSemaphore.release(@semaphore_name)
     after
       stop_peer(peer1_pid)
