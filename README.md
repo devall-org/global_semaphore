@@ -28,7 +28,7 @@ end)
 
 ```elixir
 def deps do
-  [{:global_semaphore, "~> 0.3.0"}]
+  [{:global_semaphore, "~> 0.4.0"}]
 end
 ```
 
@@ -51,6 +51,29 @@ end)
 GlobalSemaphore.with_permit({:pdf_api, 1}, fn -> call_pdf_api() end)   # high
 GlobalSemaphore.with_permit({:pdf_api, 5}, fn -> call_pdf_api() end)   # normal (default)
 GlobalSemaphore.with_permit({:pdf_api, 10}, fn -> call_pdf_api() end)  # low
+```
+
+## Introspection
+
+Inspect running semaphores across the cluster, e.g. for an admin dashboard:
+
+```elixir
+# Names of all semaphores currently running in the cluster
+GlobalSemaphore.list_names()
+#=> [:pdf_api]
+
+# Status of one semaphore (nil if not running).
+# Holders are sorted by acquired_at, waiters are in grant order.
+GlobalSemaphore.status(:pdf_api)
+#=> %{
+#     name: :pdf_api,
+#     max: 3,
+#     holders: [%{pid: #PID<0.123.0>, node: :"app@host1", acquired_at: ~U[...]}],
+#     waiters: [%{pid: #PID<0.456.0>, node: :"app@host2", priority: 5, enqueued_at: ~U[...]}]
+#   }
+
+# Status of all running semaphores
+GlobalSemaphore.status_all()
 ```
 
 ## Limitations

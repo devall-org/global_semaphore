@@ -297,6 +297,58 @@ defmodule GlobalSemaphoreTest do
     assert Task.await(live_waiter) == :acquired
   end
 
+  test "status returns holders and waiters with pid, node and timestamps" do
+    Application.put_env(:global_semaphore, :limits, [{@semaphore_name, 1}])
+    test_pid = self()
+
+    holder =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit(@semaphore_name, fn ->
+          send(test_pid, :holder_started)
+          receive(do: (:release -> :ok))
+        end)
+      end)
+
+    assert_receive :holder_started, 1000
+
+    waiter =
+      Task.async(fn ->
+        GlobalSemaphore.with_permit({@semaphore_name, 3}, fn -> :acquired end)
+      end)
+
+    wait_until_queued(1)
+
+    assert @semaphore_name in GlobalSemaphore.list_names()
+
+    status = GlobalSemaphore.status(@semaphore_name)
+    assert status.name == @semaphore_name
+    assert status.max == 1
+
+    assert [%{pid: holder_pid, node: holder_node, acquired_at: %DateTime{}}] = status.holders
+    assert holder_pid == holder.pid
+    assert holder_node == node()
+
+    assert [%{pid: waiter_pid, node: waiter_node, priority: 3, enqueued_at: %DateTime{}}] =
+             status.waiters
+
+    assert waiter_pid == waiter.pid
+    assert waiter_node == node()
+
+    assert status in GlobalSemaphore.status_all()
+
+    send(holder.pid, :release)
+    Task.await(holder)
+    assert Task.await(waiter) == :acquired
+
+    status = GlobalSemaphore.status(@semaphore_name)
+    assert status.holders == []
+    assert status.waiters == []
+  end
+
+  test "status returns nil for an unknown semaphore" do
+    assert GlobalSemaphore.status(:no_such_semaphore) == nil
+  end
+
   defp wait_until_queued(expected_count, attempts \\ 100)
 
   defp wait_until_queued(expected_count, attempts) when attempts > 0 do
